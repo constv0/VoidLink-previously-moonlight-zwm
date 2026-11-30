@@ -1,30 +1,79 @@
-name: Build VoidLink IPA
+name: Build VoidLink iPadOS/iOS IPA
 
 on:
+  workflow_dispatch:
+    inputs:
+      configuration:
+        description: "构建配置（推荐 Release）"
+        required: true
+        default: "Release"
+        type: choice
+        options:
+          - Release
+          - Debug
+      require_fullscreen:
+        description: "是否强制全屏（false = 支持 iPad 台前调度/分屏；true = 强制全屏）"
+        required: true
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
   push:
-    branches: [ "feat/frame_pacing_metal" ]
+    branches:
+      - Integration
 
 jobs:
   build:
-    name: Build VoidLink IPA
+    name: Build VoidLink IPA (${{ inputs.configuration || 'Release' }})
     runs-on: macos-latest
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v3
+      - name: Checkout repository & submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
-      - name: Checkout submodules
-        run: "git submodule update --init --recursive"
-
-      - name: Build VoidLink
+      - name: Configure iPad fullscreen / Stage Manager mode
         run: |
-          xcodebuild -verbose -scheme VoidLink -sdk iphoneos -configuration Debug archive -archivePath $PWD/build/VoidLink.xcarchive CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED="NO" CODE_SIGN_ENTITLEMENTS="" CODE_SIGNING_ALLOWED="NO"
-          mkdir -p ./build/IPA && mkdir -p ./build/IPA/Payload
-          cp -r ./build/VoidLink.xcarchive/Products/Applications/VoidLink.app ./build/IPA/Payload/VoidLink.app
-          cd ./build/IPA && zip -r ../../build/VoidLink.ipa ./Payload/* && cd ../..
+          if [ "${{ inputs.require_fullscreen }}" = "true" ]; then
+            plutil -replace UIRequiresFullScreen -bool true VoidLink/Limelight-Info.plist
+          else
+            plutil -replace UIRequiresFullScreen -bool false VoidLink/Limelight-Info.plist
+          fi
 
-      - name: Upload VoidLink IPA to Artifacts
+      - name: Generate user schemes & resolve SwiftPM dependencies
+        run: |
+          xcodebuild -project VoidLink.xcodeproj -list
+          xcodebuild -project VoidLink.xcodeproj -scheme VoidLink -resolvePackageDependencies
+
+      - name: Archive unsigned VoidLink.app
+        run: |
+          xcodebuild \
+            -project VoidLink.xcodeproj \
+            -scheme VoidLink \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -configuration "${{ inputs.configuration || 'Release' }}" \
+            archive \
+            -archivePath "$PWD/build/VoidLink.xcarchive" \
+            CURRENT_PROJECT_VERSION="${{ github.run_number }}" \
+            DEVELOPMENT_TEAM="" \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED="NO" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            CODE_SIGNING_ALLOWED="NO"
+
+      - name: Package unsigned IPA
+        run: |
+          mkdir -p build/IPA/Payload
+          cp -R build/VoidLink.xcarchive/Products/Applications/VoidLink.app build/IPA/Payload/VoidLink.app
+          cd build/IPA
+          zip -qry ../VoidLink.ipa Payload
+
+      - name: Upload VoidLink.ipa artifact
         uses: actions/upload-artifact@v4
         with:
-          name: VoidLink.ipa
+          name: VoidLink-${{ inputs.configuration || 'Release' }}.ipa
           path: build/VoidLink.ipa
+          retention-days: 30
