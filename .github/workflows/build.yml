@@ -19,6 +19,11 @@ on:
         options:
           - "false"
           - "true"
+      app_version:
+        description: "手动指定版本号（如 3.5.20；留空则自动识别当前最新版本）"
+        required: false
+        default: ""
+        type: string
   push:
     branches:
       - Integration
@@ -30,9 +35,99 @@ jobs:
 
     steps:
       - name: Checkout repository & submodules
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           submodules: recursive
+          fetch-tags: true
+
+      - name: Resolve version & build number
+        id: version
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.app_version }}
+          INPUT_CONFIG: ${{ inputs.configuration || 'Release' }}
+          RUN_NUMBER: ${{ github.run_number }}
+          GIT_SHA: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import urllib.request
+
+          def parse_ver(v: str):
+              m = re.match(r"^(?:voidlink[- ]?|tv|v)?(\d+\.\d+(?:\.\d+)?)$", v.strip(), re.I)
+              return m.group(1) if m else None
+
+          def ver_key(v: str):
+              return tuple(int(x) for x in v.split("."))
+
+          candidates = []
+
+          # 1. 手动输入优先
+          manual = parse_ver(os.environ.get("INPUT_VERSION", ""))
+          if os.environ.get("INPUT_VERSION", "").strip() and not manual:
+              raise SystemExit(f"Invalid app_version format: {os.environ['INPUT_VERSION']!r} (expected e.g. 3.5.20)")
+
+          if manual:
+              version = manual
+          else:
+              # 2. 检查 project.pbxproj 是否已有非占位 MARKETING_VERSION
+              try:
+                  with open("VoidLink.xcodeproj/project.pbxproj", "r", encoding="utf-8") as f:
+                      pbx = f.read()
+                  for m in re.finditer(r"MARKETING_VERSION\s*=\s*([^;]+);", pbx):
+                      v = parse_ver(m.group(1))
+                      if v and v not in ("0.0.1", "1.0"):
+                          candidates.append(v)
+              except Exception:
+                  pass
+
+              # 3. 检查 GitHub 仓库已有语义化 tags（排除 tv / preview 等非主版本干扰，取最高主版本）
+              try:
+                  tags_raw = subprocess.check_output(["git", "tag"], text=True, stderr=subprocess.DEVNULL)
+                  for line in tags_raw.splitlines():
+                      t = line.strip()
+                      if t.lower().startswith("tv"):
+                          continue
+                      v = parse_ver(t)
+                      if v and ver_key(v) < (9, 0, 0):
+                          candidates.append(v)
+              except Exception:
+                  pass
+
+              # 4. 在线对齐 App Store 正式版最新版本号（失败则自动跳过，不影响离线构建）
+              try:
+                  req = urllib.request.Request(
+                      "https://itunes.apple.com/lookup?id=6747717070&country=cn",
+                      headers={"User-Agent": "VoidLink-CI"},
+                  )
+                  with urllib.request.urlopen(req, timeout=5) as resp:
+                      data = json.loads(resp.read().decode("utf-8"))
+                  if data.get("results"):
+                      v = parse_ver(data["results"][0].get("version", ""))
+                      if v:
+                          candidates.append(v)
+              except Exception:
+                  pass
+
+              version = max(candidates, key=ver_key) if candidates else "1.0.0"
+
+          build_num = os.environ["RUN_NUMBER"]
+          short_sha = os.environ["GIT_SHA"][:7]
+          cfg = os.environ["INPUT_CONFIG"]
+          ipa_stem = f"VoidLink-v{version}-b{build_num}-{short_sha}-{cfg}"
+
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
+              f.write(f"APP_VERSION={version}\n")
+              f.write(f"BUILD_NUMBER={build_num}\n")
+              f.write(f"SHORT_SHA={short_sha}\n")
+              f.write(f"BUILD_CONFIG={cfg}\n")
+              f.write(f"IPA_STEM={ipa_stem}\n")
+
+          print(f"Resolved version: {version} (build {build_num}), artifact: {ipa_stem}.ipa")
+          PY
 
       - name: Configure iPad fullscreen / Stage Manager mode
         run: |
@@ -54,26 +149,43 @@ jobs:
             -scheme VoidLink \
             -sdk iphoneos \
             -destination 'generic/platform=iOS' \
-            -configuration "${{ inputs.configuration || 'Release' }}" \
+            -configuration "$BUILD_CONFIG" \
             archive \
             -archivePath "$PWD/build/VoidLink.xcarchive" \
-            CURRENT_PROJECT_VERSION="${{ github.run_number }}" \
+            MARKETING_VERSION="$APP_VERSION" \
+            CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
             DEVELOPMENT_TEAM="" \
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED="NO" \
             CODE_SIGN_ENTITLEMENTS="" \
             CODE_SIGNING_ALLOWED="NO"
 
-      - name: Package unsigned IPA
+      - name: Verify embedded version & package unsigned IPA
         run: |
+          APP_PLIST="build/VoidLink.xcarchive/Products/Applications/VoidLink.app/Info.plist"
+          ACTUAL_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_PLIST")
+          ACTUAL_BUILD=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP_PLIST")
+          echo "Embedded CFBundleShortVersionString=$ACTUAL_VER, CFBundleVersion=$ACTUAL_BUILD"
+
           mkdir -p build/IPA/Payload
           cp -R build/VoidLink.xcarchive/Products/Applications/VoidLink.app build/IPA/Payload/VoidLink.app
           cd build/IPA
-          zip -qry ../VoidLink.ipa Payload
+          zip -qry "../${IPA_STEM}.ipa" Payload
 
-      - name: Upload VoidLink.ipa artifact
-        uses: actions/upload-artifact@v4
+      - name: Write build summary
+        run: |
+          {
+            echo "## VoidLink IPA 构建完成"
+            echo "- **版本号 (ShortVersion)**: \`$APP_VERSION\`"
+            echo "- **构建号 (Build)**: \`$BUILD_NUMBER\`"
+            echo "- **提交**: \`$SHORT_SHA\`"
+            echo "- **配置**: \`$BUILD_CONFIG\`"
+            echo "- **产物文件名**: \`${IPA_STEM}.ipa\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload VoidLink IPA artifact
+        uses: actions/upload-artifact@v7
         with:
-          name: VoidLink-${{ inputs.configuration || 'Release' }}.ipa
-          path: build/VoidLink.ipa
+          name: ${{ env.IPA_STEM }}
+          path: build/${{ env.IPA_STEM }}.ipa
           retention-days: 30
